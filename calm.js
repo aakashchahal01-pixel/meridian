@@ -13,7 +13,8 @@ const PROG={
  sit:{n:'Just sit',s:'Quiet, with a bell if you like',a:'#37414f',b:'#8fa3b0'},
  own:{n:'My own rhythm',s:'Set every breath yourself',p:[4,2,6,0],say:'own',a:'#7a5a12',b:'#e8b64a'}};
 const KEYS=['in','hold','out','rest'],NAMES=['Breathe in','Hold','Breathe out','Hold'],TONES=['tin','thold','tout','thold'];
-const DEF={k:'calm',min:10,guide:'each',voice:'warm',bg:'waves',bell:0};
+const DEF={k:'calm',min:10,guide:'each',voice:'warm',bg:'piano',bell:0};
+const MOVED={waves:'ocean',rain:'stream',hum:'pads'},moved=c=>c&&MOVED[c.bg]?{...c,bg:MOVED[c.bg]}:c;      // sounds that were replaced in 1.1
 
 // Lays out a session. V and X give each clip's place in its file: [first frame, frames].
 function plan(c,V,X){
@@ -72,21 +73,38 @@ function join(pl,V,vb,X,xb){
   for(const[f,k]of pl.ev){const[a,n]=X[k]||V[k];out.set((X[k]?xb:vb).subarray(a*FB,(a+n)*FB),f*FB)}
   return out;
 }
-return{PROG,DEF,FS,FB,NAMES,plan,join};
+// The background for one sitting: whole frames laid end to end, so it repeats with no gap. iPhone ignores volume set by code,
+// so the fades are written into the frames themselves, in steps of 1.5 dB. One frame: 36 ms, 432 bytes, MPEG-1 stereo.
+const BS=.036,BB=432;
+function dim(b,h,s){for(let q=0;q<4;q++){const p=h*8+73+59*q,i=p>>3,k=8-(p&7),w=b[i]<<8|b[i+1],v=Math.max(0,(w>>k&255)-s),z=w&~(255<<k)|v<<k;b[i]=z>>8;b[i+1]=z&255}}
+function bed(b,sec,up=4,down=8){
+  const n=b.length/BB,T=Math.max(2,Math.floor(sec/BS)),U=Math.min(T>>1,Math.round(up/BS)),D=Math.min(T-U,Math.round(down/BS)),out=[];
+  const lay=(a,z,far)=>{for(let f=a;f<z;){const s=f%n,k=Math.min(n-s,z-f);let p=b.subarray(s*BB,(s+k)*BB);if(far){p=p.slice();for(let i=0;i<k;i++)dim(p,i*BB,Math.round(-8*Math.log2(Math.sin(Math.PI/2*far(f+i)))))}out.push(p);f+=k}};
+  lay(0,U,f=>(f+.5)/U);lay(U,T-D);lay(T-D,T,f=>(T-f-.5)/D);return out;
+}
+return{PROG,DEF,FS,FB,NAMES,plan,join,bed,moved};
 })();
 
 // The Calm tab and the player. A is the app's toolbox.
 const Calm=A=>{
 const{S,$,esc,ic}=A,{PROG,DEF,FS}=CALM,KEY='meridian-sit',mem={};
-const conf=()=>S.conf.calm||{},last=()=>({...DEF,...conf().last}),mine=()=>Object.entries(conf().mine||{}).filter(([,v])=>v&&!v.gone);
+const conf=()=>S.conf.calm||{},mine=()=>Object.entries(conf().mine||{}).filter(([,v])=>v&&!v.gone).map(([k,v])=>[k,CALM.moved(v)]);
+const last=()=>{const l=conf().last;return{...DEF,...(l?.bg==='waves'&&!l.name?{...l,bg:DEF.bg}:CALM.moved(l))}};      // waves was only the old default there; in a session saved by name it was kept on purpose
 const file=(n,t)=>mem[n]=mem[n]||fetch('voice/'+n).then(r=>{if(!r.ok)throw Error(n);return t==='j'?r.json():r.arrayBuffer().then(b=>new Uint8Array(b))}).catch(e=>{delete mem[n];throw e});
 const load=v=>Promise.all([file(v+'.json','j'),file(v+'.mp3'),file('sounds.json','j'),file('sounds.mp3'),file('lines.json','j')]);
 const HUSH='data:audio/wav;base64,UklGRkQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
-let el=null,bg=null,med=null,raf=0,wake=null,st=null,saved=0;
-function voices(){if(!el){el=new Audio;bg=new Audio;bg.loop=true;for(const a of[el,bg]){a.preload='auto';a.setAttribute('playsinline','')}
-  el.onpause=()=>{if(med&&med.sound&&!med.paused&&!el.ended&&!med.swap)pause(true)};el.onplay=()=>{if(med&&med.sound&&med.paused&&!med.swap)pause(false)};
+let el=null,bg=null,hint=null,glide=0,med=null,raf=0,wake=null,st=null,saved=0;
+function voices(){if(!el){el=new Audio;bg=new Audio;for(const a of[el,bg]){a.preload='auto';a.setAttribute('playsinline','')}
+  // these signals arrive late, so after quick taps the player itself is asked
+  el.onpause=()=>{if(med&&med.sound&&!med.paused&&el.paused&&!el.ended&&!med.swap)pause(true)};el.onplay=()=>{if(med&&med.sound&&med.paused&&!el.paused&&!med.swap)pause(false)};
   el.onended=()=>{if(med?.sound&&!med.swap)finish()}}try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch{}}
 const soon=p=>Promise.race([p,new Promise((_,no)=>setTimeout(()=>no(Error('slow')),12000))]);      // a sound that never starts must not hold up the session
+// Plays sound made here. Some browsers only play sound that comes from an address, so that is the second try.
+async function sound(a,blob,at,on){const url=URL.createObjectURL(blob);a.src=url;try{await soon(a.play())}catch{if(!on()||!navigator.serviceWorker?.controller)throw Error('no sound');await(await caches.open('meridian-session')).put(at,new Response(blob,{headers:{'Content-Type':'audio/mpeg'}}));if(!on())throw Error('gone');a.src=at+'?'+M.now();await soon(a.play())}return url}
+// The background eases out over a quarter of a second where the browser lets code set volume. iPhone does not, so there it stops at once.
+function low(){clearInterval(glide);bg.volume=.9;if(bg.volume===1||bg.paused||document.hidden){bg.pause();bg.volume=1;return}let n=9;glide=setInterval(()=>{if(--n>0)bg.volume=n/10;else{clearInterval(glide);bg.pause();bg.volume=1}},28)}
+function high(){clearInterval(glide);bg.volume=1;if(!bg.src||bg.ended)return;let n=0;bg.volume=.05;if(bg.volume!==1)glide=setInterval(()=>{bg.volume=Math.min(1,++n/9);if(n>8)clearInterval(glide)},28);bg.play().catch(()=>{})}
+async function under(me){if(me.c.bg==='off')return;try{const b=await file(me.c.bg+'.mp3');if(med!==me)return;me.bed=await sound(bg,new Blob(CALM.bed(b,me.end-now()-.5),{type:'audio/mpeg'}),'back/session.mp3',()=>med===me);if(med===me&&me.paused)bg.pause()}catch{}}
 const awake=async on=>{try{if(on)wake=await navigator.wakeLock?.request('screen');else{await wake?.release();wake=null}}catch{}};
 const now=()=>med?med.loading?0:med.paused?med.off:med.sound?el.currentTime:med.off+(performance.now()-med.t0)/1000:0;
 
@@ -94,15 +112,14 @@ const now=()=>med?med.loading?0:med.paused?med.off:med.sound?el.currentTime:med.
 async function begin(c){
   A.closeSheet();c={...DEF,...c};voices();
   med={c,d:A.today,off:0,t0:performance.now(),paused:false,sound:false,swap:true,end:c.min*60,loading:true};
-  el.src=HUSH;const ok=el.play().catch(()=>{});if(c.bg!=='off'){bg.src='voice/'+c.bg+'.mp3';bg.play().catch(()=>{})}else bg.removeAttribute('src');
+  el.src=HUSH;const ok=el.play().catch(()=>{});hint=null;clearInterval(glide);bg.volume=1;if(c.bg!=='off'){bg.src=HUSH;bg.play().catch(()=>{});file(c.bg+'.mp3').catch(()=>{})}else bg.removeAttribute('src');
   A.store.save('conf','calm',{last:c});draw();awake(true);const me=med;
   try{const[V,vb,X,xb,words]=await load(c.voice),pl=CALM.plan(c,V,X);if(med!==me)return;
     med.pl=pl;med.words=words;await soon(ok).catch(()=>{});if(med!==me)return;
-    const blob=new Blob([CALM.join(pl,V,vb,X,xb)],{type:'audio/mpeg'}),url=URL.createObjectURL(blob);med.url=url;el.src=url;
-    try{await soon(el.play())}catch{if(med!==me)return;if(!navigator.serviceWorker?.controller)throw Error('no sound');await(await caches.open('meridian-session')).put('session.mp3',new Response(blob,{headers:{'Content-Type':'audio/mpeg'}}));if(med!==me)return;el.src='session.mp3?'+M.now();await soon(el.play())}   // some browsers only play sound that comes from an address
-    if(med!==me)return URL.revokeObjectURL(url);med.sound=true;
+    const url=await sound(el,new Blob([CALM.join(pl,V,vb,X,xb)],{type:'audio/mpeg'}),'session.mp3',()=>med===me);
+    if(med!==me)return URL.revokeObjectURL(url);med.url=url;med.sound=true;
   }catch(e){if(med!==me)return;el.pause();med.mute=true;med.off=0;med.t0=performance.now()}
-  med.loading=false;med.swap=false;if(med.paused){med.paused=false;pause(true)}session();draw();
+  med.loading=false;med.swap=false;if(med.paused){med.paused=false;pause(true)}session();draw();under(me);
 }
 function session(){try{const m=navigator.mediaSession;if(!m)return;m.metadata=new MediaMetadata({title:name(med.c),artist:'Meridian',artwork:[{src:'icons/512.png',sizes:'512x512',type:'image/png'}]});m.setActionHandler('play',()=>pause(false));m.setActionHandler('pause',()=>pause(true));for(const x of['seekbackward','seekforward','previoustrack','nexttrack','seekto'])try{m.setActionHandler(x,null)}catch{}}catch{}}
 const name=c=>c.name||PROG[c.k]?.n||'Meditation';
@@ -128,11 +145,11 @@ function tick(){
 const keep=t=>{try{med?localStorage.setItem(KEY,JSON.stringify({c:med.c,t,d:med.d})):localStorage.removeItem(KEY)}catch{}};
 function pause(on=!med?.paused){
   if(!med||med.paused===on)return;
-  if(on){med.off=now();med.paused=true;if(med.sound)el.pause();bg.pause();awake(false)}
-  else{med.paused=false;med.t0=performance.now();if(med.sound)el.play().catch(()=>{});if(med.c.bg!=='off')bg.play().catch(()=>{});awake(true)}
+  if(on){med.off=now();med.paused=true;if(med.sound)el.pause();low();awake(false)}
+  else{med.paused=false;med.t0=performance.now();if(med.sound)el.play().catch(()=>{});if(med.c.bg!=='off')high();awake(true)}
   keep(med.off);draw();
 }
-function shut(){cancelAnimationFrame(raf);const m=med;med=null;if(el){el.pause();bg.pause()}if(m?.url)setTimeout(()=>URL.revokeObjectURL(m.url),1000);keep(0);awake(false);return m}
+function shut(){cancelAnimationFrame(raf);const m=med;med=null;if(el){el.pause();low()}for(const u of[m?.url,m?.bed])if(u)setTimeout(()=>URL.revokeObjectURL(u),1000);keep(0);awake(false);return m}
 function log(c,d,min){A.store.save('sits','s'+M.now().toString(36),{d,min,k:c.k,name:c.name||null})}
 function finish(){const{c,d}=shut();log(c,d,c.min);A.sat(d,c.min,true);over(A.plural(c.min,'quiet minute')+'.','Your meditation is ticked.',PROG[c.k])}
 function stop(){
@@ -150,11 +167,11 @@ function recover(){let k;try{k=JSON.parse(localStorage.getItem(KEY)||'null');loc
 const sits=()=>Object.values(S.sits).filter(x=>x.min>0);
 const week=()=>{const a=M.monday(A.today);return[0,1,2,3,4,5,6].map(i=>{const d=M.add(a,i);return[d,sits().filter(x=>x.d===d).reduce((m,x)=>m+x.min,0)]})};
 function run(){const on=new Set(sits().map(x=>x.d));let d=on.has(A.today)?A.today:M.add(A.today,-1),n=0;while(on.has(d)){n++;d=M.add(d,-1)}return n}
-const GUIDE=[['each','Every breath'],['count','Counted aloud'],['some','Now and then'],['tones','Soft tones']],VOICE=[['warm','Warm'],['whisper','Soft'],['deep','Deep']],BG=[['waves','Waves'],['rain','Rain'],['hum','Warm hum'],['off','None']],BELL=[[0,'Off'],[1,'1 min'],[2,'2 min'],[5,'5 min'],[10,'10 min']];
+const GUIDE=[['each','Every breath'],['count','Counted aloud'],['some','Now and then'],['tones','Soft tones']],VOICE=[['warm','Warm'],['whisper','Soft'],['deep','Deep']],BG=[['piano','Soft piano'],['pads','Warm pads'],['flute','Bansuri flute'],['stream','Stream'],['ocean','Ocean'],['off','None']],BELL=[[0,'Off'],[1,'1 min'],[2,'2 min'],[5,'5 min'],[10,'10 min']];
 const line=c=>[c.min+' min',PROG[c.k].p?GUIDE.find(x=>x[0]===c.guide)?.[1].toLowerCase():c.guide==='tones'?'bells only':'guided',BG.find(x=>x[0]===c.bg)?.[1].toLowerCase()].filter(x=>x&&x!=='none').join(' · ');
 const art=P=>`<svg class="ca" viewBox="0 0 160 130" preserveAspectRatio="xMidYMid slice" aria-hidden="true">${(P.p||[4,0,6,0]).filter(Boolean).map((n,i,l)=>`<circle cx="${112+i*3}" cy="${44+i*3}" r="${62-i*(44/l.length)}" fill="#fff" opacity="${.09+.05*i}"/>`).join('')}<circle cx="116" cy="48" r="9" fill="#ffe3a0"/></svg>`;
 function view(){
-  const l=last(),w=week(),tot=sits().reduce((a,x)=>a+x.min,0),mx=Math.max(10,...w.map(x=>x[1])),P=PROG[l.k]||PROG.calm;file('sounds.mp3').catch(()=>{});load(l.voice).catch(()=>{});
+  const l=last(),w=week(),tot=sits().reduce((a,x)=>a+x.min,0),mx=Math.max(10,...w.map(x=>x[1])),P=PROG[l.k]||PROG.calm;file('sounds.mp3').catch(()=>{});load(l.voice).catch(()=>{});if(l.bg!=='off')file(l.bg+'.mp3').catch(()=>{});
   const card=(k,c)=>{const P=PROG[k];return`<button class="prog" data-k="p-${k}" data-do="sit-set" data-p="${k}" style="--a:${P.a};--b:${P.b}">${art(P)}<span><b>${P.n}</b><small>${P.s}</small></span></button>`};
   return`<div class="plain" data-k="h"><h1>Calm</h1><p class="lede">Close your eyes. A voice does the counting.</p></div>
   <div class="hi" data-k="hi" style="--a:${P.a};--b:${P.b}"><svg class="hr" viewBox="0 0 360 220" preserveAspectRatio="xMidYMax slice" aria-hidden="true">${[150,118,88,60].map((r,i)=>`<circle class="rip" style="--i:${i}" cx="270" cy="86" r="${r}" fill="#fff" opacity="${.05+.03*i}"/>`).join('')}<circle cx="270" cy="86" r="30" fill="#ffe3a0"/></svg><p class="sm">${conf().last?'Your last session':'A good place to start'}</p><h2>${esc(name(l))}</h2><p class="sm">${line(l)}</p><div class="acts"><button class="big" data-do="sit-go">${ic('play')}Begin</button><button class="big glass" data-do="sit-set" data-p="last">Change</button></div></div>
@@ -167,16 +184,18 @@ function view(){
 const chips=(k,l,v)=>`<div class="chips" role="radiogroup">${l.map(([x,n])=>`<button class="pill" role="radio" data-do="sit-opt" data-k2="${k}" data-v="${x}" aria-checked="${String(v)===String(x)}">${n}</button>`).join('')}</div>`;
 const dial=(k,n,v,u)=>`<div class="dial"><button data-do="sit-step" data-k2="${k}" data-v="-1" aria-label="Less">${ic('minus')}</button><span><b class="num" id="d-${k}">${v}</b><small>${n}</small></span><button data-do="sit-step" data-k2="${k}" data-v="1" aria-label="More">${ic('plus')}</button></div>`;
 function setup(b){
-  const own=b.p==='own',my=b.p==='my'&&conf().mine?.[b.id];st=my?{...DEF,...my,id:b.id}:b.p==='last'?last():{...last(),name:undefined,p:undefined,k:b.p||'calm'};if(st.k==='own'&&!st.p)st.p=[...PROG.own.p];
+  const own=b.p==='own',my=b.p==='my'&&CALM.moved(conf().mine?.[b.id]);st=my?{...DEF,...my,id:b.id}:b.p==='last'?last():{...last(),name:undefined,p:undefined,k:b.p||'calm'};if(st.k==='own'&&!st.p)st.p=[...PROG.own.p];
   const P=PROG[st.k];
-  A.openSheet(`<h2>${esc(name(st))}</h2><p class="dim" style="margin-top:5px">${P.s}</p>${st.k==='own'?`<h3>Your rhythm, in seconds</h3><div class="card dials">${['Breathe in','Hold','Breathe out','Hold'].map((n,i)=>dial('p'+i,n,st.p[i])).join('')}</div>`:''}<h3>How long?</h3><div class="card">${dial('min','minutes',st.min)}<div class="chips" style="justify-content:center;margin-top:4px">${[3,5,10,15,20,30].map(n=>`<button class="pill" data-do="sit-min" data-v="${n}">${n}</button>`).join('')}</div></div><h3>${P.p?'Guidance':'Voice'}</h3>${P.p?chips('guide',GUIDE,st.guide):chips('guide',P.l?[['each','Guided']]:[['each','Voice'],['tones','Bells only']],st.guide==='tones'&&!P.l?'tones':'each')}<h3>Whose voice?</h3>${chips('voice',VOICE,st.voice)}<p class="sm dim" style="margin:8px 4px 0">Tap one to hear it.</p><h3>Background</h3>${chips('bg',BG,st.bg)}<h3>A bell every</h3>${chips('bell',BELL,st.bell)}<button class="big" data-do="sit-go" data-set="1" style="width:100%;margin-top:24px">${ic('play')}Begin</button><label class="f" for="sn">Keep it as</label><div style="display:flex;gap:8px"><input type="text" id="sn" maxlength="40" placeholder="My morning ten" value="${esc(st.name||'')}"><button class="pill" data-do="sit-keep" style="min-height:50px;border-radius:14px">Save</button></div>${my?`<button class="pill" data-do="sit-gone" data-id="${b.id}" style="margin-top:14px;color:var(--red)">Delete session</button>`:''}`,{close(){if(!med){el?.pause();bg?.pause()}}});
+  A.openSheet(`<h2>${esc(name(st))}</h2><p class="dim" style="margin-top:5px">${P.s}</p>${st.k==='own'?`<h3>Your rhythm, in seconds</h3><div class="card dials">${['Breathe in','Hold','Breathe out','Hold'].map((n,i)=>dial('p'+i,n,st.p[i])).join('')}</div>`:''}<h3>How long?</h3><div class="card">${dial('min','minutes',st.min)}<div class="chips" style="justify-content:center;margin-top:4px">${[3,5,10,15,20,30].map(n=>`<button class="pill" data-do="sit-min" data-v="${n}">${n}</button>`).join('')}</div></div><h3>${P.p?'Guidance':'Voice'}</h3>${P.p?chips('guide',GUIDE,st.guide):chips('guide',P.l?[['each','Guided']]:[['each','Voice'],['tones','Bells only']],st.guide==='tones'&&!P.l?'tones':'each')}<h3>Whose voice?</h3>${chips('voice',VOICE,st.voice)}<p class="sm dim" style="margin:8px 4px 0">Tap one to hear it.</p><h3>Background</h3>${chips('bg',BG,st.bg)}<p class="sm dim" style="margin:8px 4px 0">Tap one to hear it.</p><h3>A bell every</h3>${chips('bell',BELL,st.bell)}<button class="big" data-do="sit-go" data-set="1" style="width:100%;margin-top:24px">${ic('play')}Begin</button><label class="f" for="sn">Keep it as</label><div style="display:flex;gap:8px"><input type="text" id="sn" maxlength="40" placeholder="My morning ten" value="${esc(st.name||'')}"><button class="pill" data-do="sit-keep" style="min-height:50px;border-radius:14px">Save</button></div>${my?`<button class="pill" data-do="sit-gone" data-id="${b.id}" style="margin-top:14px;color:var(--red)">Delete session</button>`:''}`,{close(){hint=null;if(!med&&el){el.pause();low()}}});
   load(st.voice).catch(()=>{});
 }
-async function hear(v){voices();med||(el.src=HUSH);const ok=el.play().catch(()=>{});try{const[V,vb]=await load(v);await ok;if(med)return;const u=new Uint8Array((V.hello[1])*144);u.set(vb.subarray(V.hello[0]*144,(V.hello[0]+V.hello[1])*144));el.src=URL.createObjectURL(new Blob([u],{type:'audio/mpeg'}));await el.play()}catch{}}
+// Only one sample plays at a time. hint is the one that was asked for last.
+async function hear(v){voices();const me=hint={};low();med||(el.src=HUSH);const ok=el.play().catch(()=>{});try{const[V,vb]=await load(v);await ok;if(med||hint!==me)return;const u=new Uint8Array((V.hello[1])*144);u.set(vb.subarray(V.hello[0]*144,(V.hello[0]+V.hello[1])*144));el.src=URL.createObjectURL(new Blob([u],{type:'audio/mpeg'}));await el.play()}catch{}}
+async function taste(v){voices();const me=hint={};el.pause();if(v==='off')return low();clearInterval(glide);bg.volume=1;bg.src=HUSH;const ok=bg.play().catch(()=>{});try{const b=await file(v+'.mp3');await ok;if(med||hint!==me)return;const u=await sound(bg,new Blob(CALM.bed(b,14,1.5,3),{type:'audio/mpeg'}),'back/session.mp3',()=>!med&&hint===me);setTimeout(()=>URL.revokeObjectURL(u),20000)}catch{}}
 const fix=c=>{c={...c};if(PROG[c.k].l&&c.guide==='tones')c.guide='each';return c};
 const DO={
  'sit-set':setup,'sit-go'(b){begin(fix(b.set?(({id,...c})=>c)(st):last()))},'sit-pause':()=>{if(!med?.loading)pause()},'sit-stop':stop,'sit-close':()=>A.left(true),
- 'sit-opt'(b,e){A.radio(e);st[b.k2]=b.k2==='bell'?+b.v:b.v;if(b.k2==='voice')hear(b.v);if(b.k2==='bg'){voices();if(b.v==='off')bg.pause();else{bg.src='voice/'+b.v+'.mp3';bg.play().catch(()=>{})}}},
+ 'sit-opt'(b,e){A.radio(e);st[b.k2]=b.k2==='bell'?+b.v:b.v;if(b.k2==='voice')hear(b.v);if(b.k2==='bg')taste(b.v)},
  'sit-min'(b){st.min=+b.v;$('#d-min').textContent=st.min},
  'sit-step'(b){const d=+b.v;if(b.k2==='min')st.min=Math.min(60,Math.max(1,st.min+d));else{const i=+b.k2[1],lo=i%2?0:2;st.p[i]=Math.min(12,Math.max(lo,st.p[i]+d))}$('#d-'+b.k2).textContent=b.k2==='min'?st.min:st.p[+b.k2[1]]},
  'sit-keep'(){const n=$('#sn').value.trim();if(!n)return $('#sn').focus();const{id,...c}=st,k=id||'m'+M.now().toString(36);A.store.save('conf','calm',{mine:{...conf().mine,[k]:{...fix(c),name:n}}});A.closeSheet();A.render();A.toast('Saved to My sessions')},
